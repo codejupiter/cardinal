@@ -1,0 +1,93 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  engine:
+    name: engine (C++) — ${{ matrix.sanitize == '' && 'release' || matrix.sanitize }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: ["", "address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++
+      - name: configure
+        run: |
+          if [ -z "${{ matrix.sanitize }}" ]; then
+            cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          else
+            cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSANITIZE=${{ matrix.sanitize }}
+          fi
+      - name: build
+        run: cmake --build engine/build
+      - name: test
+        run: ctest --test-dir engine/build --output-on-failure
+      - name: benchmark (release only)
+        if: matrix.sanitize == ''
+        run: engine/build/carde_bench
+
+  control:
+    name: control plane (Go)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: vet
+        run: cd control && go vet ./...
+      - name: gofmt check
+        run: |
+          cd control
+          test -z "$(gofmt -l ./cmd ./internal)" || (gofmt -d ./cmd ./internal; exit 1)
+      - name: test (race)
+        run: cd control && go test -race ./...
+
+  integration:
+    name: end-to-end
+    runs-on: ubuntu-latest
+    needs: [engine, control]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++
+      - name: build engine
+        run: cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build engine/build
+      - name: build control
+        run: cd control && go build -o /tmp/cardinal ./cmd/cardinal && go build -o /tmp/cardctl ./cmd/cardctl
+      - name: roundtrip
+        run: |
+          engine/build/carded --socket /tmp/ci.sock --wal /tmp/ci.wal &
+          sleep 1
+          /tmp/cardinal --listen 127.0.0.1:18080 --engine /tmp/ci.sock &
+          sleep 1
+          curl -sf 127.0.0.1:18080/healthz
+          curl -sf -XPOST 127.0.0.1:18080/api/v1/write -d '{"series":[{"metric":"cpu","samples":[{"ts":1000,"value":10},{"ts":2000,"value":20}]}]}'
+          curl -sf -XPOST 127.0.0.1:18080/api/v1/query -d '{"metric":"cpu","start":0,"end":9999,"agg":"avg"}' | grep -q '"scalar":15'
+      - name: multi-node roundtrip (RF=2, W=2, quorum reads)
+        run: |
+          for i in 0 1 2; do engine/build/carded --socket /tmp/m$i.sock --wal /tmp/m$i.wal & done
+          sleep 1
+          /tmp/cardinal --listen 127.0.0.1:18090 \
+            --peer node-0=/tmp/m0.sock --peer node-1=/tmp/m1.sock --peer node-2=/tmp/m2.sock \
+            --rf 2 --write-quorum 2 --read-consistency quorum &
+          sleep 1
+          curl -sf 127.0.0.1:18090/healthz
+          curl -sf -XPOST 127.0.0.1:18090/api/v1/write -d '{"series":[{"metric":"cpu","labels":{"host":"a"},"samples":[{"ts":1000,"value":10},{"ts":2000,"value":20},{"ts":3000,"value":30}]}]}'
+          curl -sf -XPOST 127.0.0.1:18090/api/v1/query -d '{"metric":"cpu","labels":{"host":"a"},"start":0,"end":9999,"agg":"sum"}' | grep -q '"scalar":60'
+      - name: shared-memory ingest smoke
+        run: |
+          cd control && go build -o /tmp/shmbench ./cmd/shmbench && cd ..
+          rm -f /tmp/s.sock /dev/shm/ci.ring
+          engine/build/carded --socket /tmp/s.sock --no-wal --shm /dev/shm/ci.ring --shm-capacity 65536 &
+          sleep 1
+          /tmp/shmbench --socket /tmp/s.sock --shm /dev/shm/ci.ring --n 50000
