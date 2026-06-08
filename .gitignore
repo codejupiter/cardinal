@@ -1,0 +1,23 @@
+# C++ build dirs
+engine/build/
+engine/build-asan/
+engine/build-tsan/
+*.o
+*.a
+
+# Go
+control/cardinal
+control/cardctl
+*.test
+
+# runtime
+*.sock
+*.wal
+*.ring
+*.pid
+
+# editor / os
+.DS_Store
+*.swp
+.vscode/
+.idea/
